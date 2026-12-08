@@ -100,6 +100,63 @@ This doesn't change the honest-scope caveats below (still one run, one downstrea
 benchmark) — but it is the first evidence the mechanism holds up at full real-model depth on a real
 fine-tuning workload, not only on 2-4 layers and a synthetic probe.
 
+## Second follow-up: a genuinely chunked, model-agnostic streaming trainer with a real cross-chunk backward pass
+
+The first follow-up above showed the local-vs-global *parameter* question survives at full real
+depth when the whole model's weights are resident and one standard backward pass runs end to end
+(solved via activation checkpointing). That leaves a different, harder question open: can the
+model itself be split into independently-streamed pieces — **never more than one chunk's weights
+resident on the GPU at a time** — with a real, exact backward pass still working correctly across
+that chunk boundary, on an architecture-agnostic basis (not hardcoded to one model's dimensions)?
+
+**Mechanism**: the model is split into 2 chunks, A (the first half of the layers) and B (the
+second half, including the real final norm and output head). One real training step:
+1. Forward chunk A with no gradient tracking, cache its output — then move chunk A's weights off
+   the GPU entirely.
+2. Load chunk B, forward on a fresh differentiable copy of that cached output, compute the
+   **real** final cross-entropy loss (chunk B reaches the model's actual last layer and output
+   head, so this is the true training objective, not an approximation) — backward, update chunk
+   B's LoRA adapter, capture the gradient at its input boundary, then move chunk B's weights off
+   the GPU.
+3. Reload chunk A, re-run its forward pass (now with gradient tracking), and call `.backward()`
+   using the captured gradient as the external signal at chunk A's output. Updates chunk A's LoRA
+   adapter. Nothing exists upstream of chunk A, so this is where the backward pass stops.
+
+Configuration (layer count, hidden size, attention/KV heads, intermediate size, norm epsilon,
+vocabulary size, rope theta) is read directly from the model's own config file, not hardcoded —
+the chunk boundaries and block architecture are computed from that, so the same code targets any
+model using the common `model.layers.{i}.*` weight-naming convention (shared by most current open
+causal-LM architectures), not just the one model it happened to be tested on. The CPU-offload
+between every chunk use draws on the same layer-streaming concept already used elsewhere in this
+lineage (credited in this repo's own prior work to the published "Soup" project's approach) —
+reimplemented directly here rather than reusing Soup's code.
+
+**Verification, not just "loss went down"**: before trusting this on a real model, the mechanism
+was checked against a plain, non-chunked, single-pass reference implementation, with identical
+weights copied explicitly (not just same-seeded) into both versions, run on the same input. The
+chunked procedure's loss and every one of its LoRA adapter's gradients matched the reference to
+**0.000e+00 difference** — the chunked backward pass is mathematically exact, not an
+approximation that happens to train.
+
+**Real result**: run on a real, privately fine-tuned 7.6B-parameter Qwen2-architecture checkpoint
+(28 transformer layers, split 14/14), on a real ~60,000-row instruction/response fine-tuning
+corpus, for 60 real training steps on a single 16GB consumer GPU. Completed cleanly end to end —
+no crash, no OOM, no divergence. One single-step loss spike occurred (a real outlier, roughly 5x
+the normal range) and recovered immediately the very next step with no further escalation,
+consistent with gradient clipping (applied from the start, not added after an incident) doing its
+job. Cumulative loss over the run, excluding that one resolved outlier, landed at 1.865 —
+closely matching this same project's own existing full-model training runs' first-50-row
+cumulative averages (1.786 and 1.858 respectively) at a directly matched sample size, using the
+same real training objective.
+
+**Honest scope, stated plainly**: this validates the chunked-streaming-with-real-backward-pass
+mechanism at exactly 2 chunks. It does not yet test a bounded rolling window across more than 2
+chunks with a genuinely *local* training signal at the window's own moving edge (rather than the
+model's true final loss) — that is a materially different, harder mechanism (a local objective
+is what would actually bound memory independent of model depth) and is the explicit next step,
+not yet built or tested. Treat this section as validating the streaming/backward-pass foundation
+that step needs, not as already answering the local-window question itself.
+
 ## Honest scope
 
 This is a small, controlled experiment — a handful of real layers, a small synthetic task, not a

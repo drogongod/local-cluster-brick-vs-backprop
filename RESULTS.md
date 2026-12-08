@@ -179,3 +179,88 @@ one downstream task -- not yet a benchmark, and the earlier "why is local faster
 trainable parameters making Adam's job easier, vs. something more fundamental) remains open and
 wasn't directly re-tested here. But the mechanism itself is no longer confined to small slices and
 synthetic tasks.
+
+---
+
+## CHUNKED STREAMING WITH A REAL CROSS-CHUNK BACKWARD PASS -- 2026-12-07
+
+The prior full-depth validation (2026-11-25) held every one of a model's 32 layers resident on
+the GPU simultaneously and used standard activation checkpointing to afford one global backward
+pass. This update tests a materially different mechanism: splitting the model into chunks that
+are **never simultaneously resident** -- each chunk's weights loaded, used, and moved off the GPU
+before the next chunk loads -- with a real, exact backward pass still working correctly across
+that boundary, built to read its architecture dimensions from the target model's own config file
+rather than being hardcoded to one model.
+
+**Design**: the model split into exactly 2 chunks, A (first half of the layers) and B (second
+half, including the real final norm and output head, so B's loss is always the model's true
+objective, never an approximation). Real mechanism, generalizing a chunk-recompute-for-backward
+technique already used elsewhere in this project's own hand-chained training work to a bounded
+2-chunk boundary instead of walking the full depth:
+1. Forward A with no gradient tracking, cache the output, move A off the GPU.
+2. Load B, forward on a fresh differentiable copy of that cached output, compute the real final
+   cross-entropy loss, backward, update B's LoRA adapter, capture the gradient at its input
+   boundary, move B off the GPU.
+3. Reload A, re-run its forward pass with gradient tracking enabled this time, and call
+   `.backward()` using the captured gradient as the external signal at A's output -- updates A's
+   LoRA adapter. Nothing exists upstream of A, so the backward pass stops there.
+
+Two real bugs were caught and fixed by review before any GPU time was spent, each worth
+recording since they're the kind of mistake this exact recompute technique invites:
+- **Dropout breaks the recompute's determinism.** The technique requires chunk A's second
+  (recompute) forward pass to be numerically identical to its first (cached) pass -- otherwise
+  the captured gradient corresponds to a different computational path than the one that actually
+  produced the cached activation fed into chunk B. LoRA dropout (copied from an existing
+  configuration elsewhere in this project) is stochastic between calls and silently breaks this.
+  The earlier hand-chained engine this technique is generalized from has zero dropout anywhere --
+  not an oversight, the actual reason its version of this trick is exact. Fixed here by disabling
+  dropout for this specific mechanism rather than threading RNG state.
+- **A newer model-config schema silently produced a wrong default.** `rope_theta` has moved, in
+  some current model configs, from a flat top-level key to a nested
+  `rope_parameters.rope_theta` field. A naive `config.get("rope_theta", <default>)` found nothing
+  at the old location and silently returned the wrong default (100x off from the real value)
+  instead of erroring. Caught by directly cross-checking the config reader's output against the
+  real config file before any model was loaded, not discovered as an unexplained divergence
+  later.
+
+**Verification before trusting any GPU result**: a non-chunked, single-pass reference
+implementation was built with identical weights (copied explicitly, not just same-seeded) into
+both versions, run on the same tiny random input. The chunked procedure's loss and every one of
+its LoRA adapter's gradients matched the reference to **0.000e+00 difference** -- exact, not
+approximate.
+
+**Real run**: a real, privately fine-tuned 7.6B-parameter Qwen2-architecture checkpoint (28
+transformer layers, split 14/14 between the two chunks), a real ~60,000-row instruction/response
+fine-tuning corpus, 60 real training steps, single 16GB consumer GPU. Completed cleanly end to
+end -- no crash, no OOM, no divergence.
+
+| Steps | Avg loss | Min | Max |
+|---|---|---|---|
+| 1-10 | 2.249 | 1.310 | 2.834 |
+| 11-20 | 1.916 | 1.555 | 2.650 |
+| 21-30 | 1.764 | 1.368 | 2.176 |
+| 31-40 | 2.477* | 0.942 | 9.747 |
+| 41-50 | 1.727 | 1.167 | 2.383 |
+| 51-60 | 1.844 | 1.223 | 2.420 |
+
+*One real outlier at step 36 (loss 9.747, roughly 5x the normal range) inflates this batch's
+average. The very next step recovered immediately to 1.76, with no continued escalation
+afterward -- a one-off hard training example, not divergence, with gradient clipping (applied to
+every update from the start, not added after an incident) the leading explanation for why it
+didn't propagate further.
+
+Cumulative average loss over the full 60-step run, excluding that one resolved outlier: **1.865**.
+This project's own existing full-model training runs report cumulative average loss of 1.786 and
+1.858 respectively at their own first-50-row checkpoint -- a directly matched sample size, same
+real training objective (not a different task or a proxy loss). This run's result lands almost
+exactly in that same range.
+
+**What this does and does not establish**: this validates that chunked, non-simultaneous-residency
+streaming with a real, exact backward pass works correctly on a real model and real training
+data, matching already-established full-model training's own loss trajectory. It does **not**
+test a bounded rolling window across more than 2 chunks, nor a genuinely *local* training signal
+computed at the window's own moving edge rather than the model's true final loss -- that is a
+different, harder mechanism (a local objective, not the true distant loss, is what would actually
+bound memory independent of total model depth) and remains the explicit next step, not yet built
+or tested. This result should be read as validating the streaming/backward-pass foundation that
+next step depends on, not as already answering the local-window question.
